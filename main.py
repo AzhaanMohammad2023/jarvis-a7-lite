@@ -1,6 +1,6 @@
 import os
 from fastapi import FastAPI
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel
 from google import genai
 from google.genai import types
@@ -16,12 +16,63 @@ SYSTEM_PROMPT = (
     "Keep every answer under 2 short sentences."
 )
 
+ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" fill="#050a14"/>
+  <circle cx="256" cy="256" r="170" fill="none" stroke="#00e5ff" stroke-width="26"/>
+  <circle cx="256" cy="256" r="110" fill="none" stroke="#00e5ff" stroke-width="10" opacity="0.6"/>
+  <circle cx="256" cy="256" r="46" fill="#00e5ff"/>
+</svg>"""
+
+SW_JS = """self.addEventListener('install', (e) => {
+  self.skipWaiting();
+});
+
+self.addEventListener('activate', (e) => {
+  e.waitUntil(clients.claim());
+});
+
+self.addEventListener('fetch', (e) => {
+  e.respondWith(fetch(e.request));
+});
+"""
+
 class AskRequest(BaseModel):
     message: str
 
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+@app.get("/manifest.json")
+def manifest():
+    return JSONResponse(
+        content={
+            "name": "J.A.R.V.I.S.",
+            "short_name": "Jarvis",
+            "start_url": "/",
+            "scope": "/",
+            "display": "standalone",
+            "background_color": "#050a14",
+            "theme_color": "#050a14",
+            "icons": [
+                {
+                    "src": "/icon.svg",
+                    "sizes": "192x192 512x512",
+                    "type": "image/svg+xml",
+                    "purpose": "any maskable",
+                }
+            ],
+        },
+        media_type="application/manifest+json",
+    )
+
+@app.get("/icon.svg")
+def icon():
+    return Response(content=ICON_SVG, media_type="image/svg+xml")
+
+@app.get("/sw.js")
+def service_worker():
+    return Response(content=SW_JS, media_type="application/javascript")
 
 @app.post("/ask")
 def ask_jarvis(req: AskRequest):
@@ -49,6 +100,9 @@ def hud():
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#050a14" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
   <title>J.A.R.V.I.S.</title>
   <style>
     body {
@@ -85,6 +139,10 @@ def hud():
   <div id="reply"></div>
 
   <script>
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('/sw.js', { scope: '/' });
+    }
+
     const ring = document.getElementById('ring');
     const statusEl = document.getElementById('status');
     const replyEl = document.getElementById('reply');
