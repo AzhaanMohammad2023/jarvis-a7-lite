@@ -365,7 +365,39 @@ def hud():
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.register('/sw.js', { scope: '/' });
     }
+const jarvisAudio = new Audio();
+jarvisAudio.preload = 'none';
 
+function playChime(freq = 880, duration = 0.08) {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.value = freq;
+    gain.gain.setValueAtTime(0.05, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + duration);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + duration);
+    osc.onended = () => ctx.close();
+  } catch (_) {}
+}
+
+function fallbackSpeak(text, onStart, onDone) {
+  window.speechSynthesis.cancel();
+  const utter = new SpeechSynthesisUtterance(text);
+  if (selectedVoice) utter.voice = selectedVoice;
+  utter.lang = selectedVoice ? selectedVoice.lang : 'en-IN';
+  utter.rate = 1.0;
+  utter.pitch = 0.94;
+  utter.onstart = onStart;
+  utter.onend = onDone;
+  utter.onerror = onDone;
+  window.speechSynthesis.speak(utter);
+}
     const coreWrap = document.getElementById('core-wrap');
     const coreLabel = document.getElementById('core-label');
     const coreSub = document.getElementById('core-sub');
