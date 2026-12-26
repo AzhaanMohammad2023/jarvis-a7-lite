@@ -575,3 +575,24 @@ def hud():
   </script>
 </body>
 </html>"""
+import io
+import edge_tts
+from fastapi import Query
+from fastapi.responses import StreamingResponse
+
+DEFAULT_VOICE = "en-GB-RyanNeural"
+
+@app.get("/tts")
+async def tts(
+    text: str = Query(..., min_length=1, max_length=600),
+    voice: str = Query(DEFAULT_VOICE),
+    rate: str = Query("+0%"),
+    pitch: str = Query("+0Hz"),
+):
+    communicate = edge_tts.Communicate(text=text.strip(), voice=voice, rate=rate, pitch=pitch)
+    buf = io.BytesIO()
+    async for chunk in communicate.stream():
+        if chunk["type"] == "audio":
+            buf.write(chunk["data"])
+    buf.seek(0)
+    return StreamingResponse(buf, media_type="audio/mpeg")
