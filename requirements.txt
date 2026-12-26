@@ -1,3 +1,5 @@
 fastapi
 uvicorn
 google-genai
+httpx
+edge-tts
