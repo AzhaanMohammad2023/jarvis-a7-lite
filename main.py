@@ -1,18 +1,33 @@
-import os
-from fastapi import FastAPI
-from fastapi.responses import HTMLResponse, JSONResponse, Response
-from pydantic import BaseModel
+import io
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+import edge_tts
+import httpx
+from fastapi import FastAPI, Query
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from google import genai
 from google.genai import types
+from pydantic import BaseModel
 
 app = FastAPI()
 
+# Reads GEMINI_API_KEY automatically from Render environment variables
 client = genai.Client()
+
+DEFAULT_VOICE = "en-GB-RyanNeural"
+DEFAULT_CITY = "Lucknow"
+DEFAULT_LAT = 26.8467
+DEFAULT_LON = 80.9462
 
 SYSTEM_PROMPT = (
     "You are Jarvis, a calm, sharp, concise AI voice assistant. "
     "Reply in plain spoken English (no markdown, no emojis, no bullet lists). "
     "Keep every answer under 2 short sentences."
+)
+
+WEATHER_KEYWORDS = (
+    "weather", "temperature", "temp", "rain", "fog", "forecast", "humidity", "cold", "hot"
 )
 
 ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
@@ -26,12 +41,45 @@ SW_JS = """self.addEventListener('install', (e) => self.skipWaiting());
 self.addEventListener('activate', (e) => e.waitUntil(clients.claim()));
 self.addEventListener('fetch', (e) => e.respondWith(fetch(e.request)));"""
 
+
 class AskRequest(BaseModel):
     message: str
+
+
+def get_ist_datetime() -> str:
+    now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
+    return now_ist.strftime("%A, %d %B %Y, %I:%M %p IST")
+
+
+def get_weather_summary(
+    city: str = DEFAULT_CITY, lat: float = DEFAULT_LAT, lon: float = DEFAULT_LON
+) -> str:
+    url = "https://api.open-meteo.com/v1/forecast"
+    params = {
+        "latitude": lat,
+        "longitude": lon,
+        "current": "temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m",
+        "timezone": "Asia/Kolkata",
+    }
+    try:
+        with httpx.Client(timeout=4.0) as http:
+            res = http.get(url, params=params)
+            res.raise_for_status()
+            cur = res.json().get("current", {})
+        return (
+            f"{city} weather: {cur.get('temperature_2m')}°C "
+            f"(feels like {cur.get('apparent_temperature')}°C), "
+            f"humidity {cur.get('relative_humidity_2m')}%, "
+            f"wind {cur.get('wind_speed_10m')} km/h."
+        )
+    except Exception:
+        return f"{city} live weather unavailable right now."
+
 
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
 
 @app.get("/manifest.json")
 def manifest():
@@ -56,25 +104,53 @@ def manifest():
         media_type="application/manifest+json",
     )
 
+
 @app.get("/icon.svg")
 def icon():
     return Response(content=ICON_SVG, media_type="image/svg+xml")
 
+
 @app.get("/sw.js")
 def service_worker():
     return Response(content=SW_JS, media_type="application/javascript")
+
+
+@app.get("/tts")
+async def tts(
+    text: str = Query(..., min_length=1, max_length=600),
+    voice: str = Query(DEFAULT_VOICE),
+    rate: str = Query("+0%"),
+    pitch: str = Query("+0Hz"),
+):
+    communicate = edge_tts.Communicate(
+        text=text.strip(), voice=voice, rate=rate, pitch=pitch
+    )
+    buf = io.BytesIO()
+    async for chunk in communicate.stream():
+        if chunk["type"] == "audio":
+            buf.write(chunk["data"])
+    buf.seek(0)
+    return StreamingResponse(buf, media_type="audio/mpeg")
+
 
 @app.post("/ask")
 def ask_jarvis(req: AskRequest):
     user_text = req.message.strip()
     if not user_text:
         return {"reply": "I did not catch that, sir."}
+
+    context_lines = [f"Current date and time: {get_ist_datetime()}."]
+    if any(word in user_text.lower() for word in WEATHER_KEYWORDS):
+        context_lines.append(get_weather_summary())
+
+    dynamic_prompt = f"{SYSTEM_PROMPT} " + " ".join(context_lines)
+
     try:
         response = client.models.generate_content(
             model="gemini-3.5-flash-lite",
             contents=user_text,
             config=types.GenerateContentConfig(
-                system_instruction=SYSTEM_PROMPT,
+                system_instruction=dynamic_prompt,
                 max_output_tokens=120,
             ),
         )
@@ -82,6 +158,7 @@ def ask_jarvis(req: AskRequest):
         return {"reply": reply or "Ready when you are."}
     except Exception as e:
         return {"reply": f"Connection issue: {str(e)[:80]}"}
+
 
 @app.get("/", response_class=HTMLResponse)
 def hud():
@@ -98,7 +175,6 @@ def hud():
     :root {
       --bg: #030712;
       --cyan: #00e5ff;
-      --cyan-dim: rgba(0, 229, 255, 0.16);
       --pink: #ff2e88;
       --amber: #ffab00;
       --green: #00ffa3;
@@ -106,9 +182,14 @@ def hud():
       --muted: #648296;
     }
     * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-    body {
+    html, body {
+      width: 100vw;
+      height: 100dvh;
       margin: 0;
-      min-height: 100vh;
+      overflow: hidden;
+      overscroll-behavior: none;
+    }
+    body {
       background:
         radial-gradient(circle at 50% 42%, rgba(0, 229, 255, 0.10), transparent 55%),
         linear-gradient(rgba(0, 229, 255, 0.03) 1px, transparent 1px),
@@ -117,16 +198,15 @@ def hud():
       background-size: 100% 100%, 36px 36px, 36px 36px, 100% 100%;
       color: var(--text);
       font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: space-between;
-      padding: 18px 20px 22px;
-      overflow: hidden;
+      display: grid;
+      grid-template-rows: auto minmax(0, 1fr) auto;
+      gap: 10px;
+      padding: 14px 20px 18px;
     }
     header {
       width: 100%;
-      max-width: 680px;
+      max-width: 720px;
+      margin: 0 auto;
       display: flex;
       justify-content: space-between;
       align-items: center;
@@ -145,53 +225,42 @@ def hud():
       background: rgba(0, 229, 255, 0.06);
       font-size: 11px;
     }
-    .dot {
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-      background: var(--muted);
-    }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
     .dot.active { background: var(--green); box-shadow: 0 0 8px var(--green); }
     .dot.listening { background: var(--pink); box-shadow: 0 0 8px var(--pink); }
     .dot.thinking { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
     .dot.speaking { background: var(--cyan); box-shadow: 0 0 8px var(--cyan); }
 
     main {
-      flex: 1;
+      min-height: 0;
       width: 100%;
-      max-width: 680px;
+      max-width: 720px;
+      margin: 0 auto;
       display: flex;
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      gap: 18px;
+      gap: 14px;
+      overflow: hidden;
     }
-
-    /* Arc Reactor Core */
     .core-wrap {
       position: relative;
-      width: 220px;
-      height: 220px;
+      width: 210px;
+      height: 210px;
       display: flex;
       align-items: center;
       justify-content: center;
       cursor: pointer;
       user-select: none;
     }
-    .ring-outer, .ring-mid {
-      position: absolute;
-      border-radius: 50%;
-      pointer-events: none;
-    }
+    .ring-outer, .ring-mid { position: absolute; border-radius: 50%; pointer-events: none; }
     .ring-outer {
-      width: 220px;
-      height: 220px;
+      width: 210px; height: 210px;
       border: 2px dashed rgba(0, 229, 255, 0.35);
       animation: spin 18s linear infinite;
     }
     .ring-mid {
-      width: 186px;
-      height: 186px;
+      width: 176px; height: 176px;
       border: 3px solid transparent;
       border-top-color: var(--cyan);
       border-bottom-color: var(--cyan);
@@ -199,8 +268,7 @@ def hud():
       opacity: 0.75;
     }
     .core {
-      width: 146px;
-      height: 146px;
+      width: 140px; height: 140px;
       border-radius: 50%;
       border: 3px solid var(--cyan);
       background: radial-gradient(circle, rgba(0, 229, 255, 0.22), rgba(3, 7, 18, 0.92));
@@ -212,20 +280,9 @@ def hud():
       text-align: center;
       transition: all 0.22s ease;
     }
-    .core-label {
-      font-size: 13px;
-      font-weight: 600;
-      letter-spacing: 3px;
-      color: var(--cyan);
-    }
-    .core-sub {
-      font-size: 10px;
-      letter-spacing: 1.5px;
-      color: var(--muted);
-      margin-top: 5px;
-    }
+    .core-label { font-size: 13px; font-weight: 600; letter-spacing: 3px; color: var(--cyan); }
+    .core-sub { font-size: 10px; letter-spacing: 1.5px; color: var(--muted); margin-top: 5px; }
 
-    /* State colors */
     .state-listening .ring-mid { border-top-color: var(--pink); border-bottom-color: var(--pink); animation-duration: 2.2s; }
     .state-listening .ring-outer { border-color: rgba(255, 46, 136, 0.4); }
     .state-listening .core {
@@ -251,29 +308,15 @@ def hud():
     @keyframes spin-rev { from { transform: rotate(360deg); } to { transform: rotate(0deg); } }
     @keyframes pulse { from { transform: scale(1); } to { transform: scale(1.08); } }
 
-    /* Live transcript & equalizer */
-    .eq {
-      display: flex;
-      gap: 5px;
-      height: 22px;
-      align-items: center;
-      opacity: 0.25;
-      transition: opacity 0.2s;
-    }
+    .eq { display: flex; gap: 5px; height: 20px; align-items: center; opacity: 0.25; transition: opacity 0.2s; }
     .eq.on { opacity: 1; }
-    .eq span {
-      width: 4px;
-      height: 6px;
-      border-radius: 3px;
-      background: var(--cyan);
-      animation: bar 0.9s ease-in-out infinite;
-    }
+    .eq span { width: 4px; height: 6px; border-radius: 3px; background: var(--cyan); animation: bar 0.9s ease-in-out infinite; }
     .eq.pink span { background: var(--pink); }
     .eq span:nth-child(2) { animation-delay: 0.15s; }
     .eq span:nth-child(3) { animation-delay: 0.3s; }
     .eq span:nth-child(4) { animation-delay: 0.45s; }
     .eq span:nth-child(5) { animation-delay: 0.6s; }
-    @keyframes bar { 0%, 100% { height: 6px; } 50% { height: 22px; } }
+    @keyframes bar { 0%, 100% { height: 6px; } 50% { height: 20px; } }
 
     #live-text {
       min-height: 22px;
@@ -281,24 +324,26 @@ def hud():
       color: var(--cyan);
       letter-spacing: 0.4px;
       text-align: center;
-      opacity: 0.9;
+      opacity: 0.92;
+      max-width: 600px;
     }
 
-    /* Conversation feed */
     #log {
       width: 100%;
       max-width: 600px;
-      height: 120px;
-      overflow-y: auto;
+      min-height: 0;
+      max-height: 110px;
+      overflow: hidden;
       background: rgba(6, 16, 30, 0.72);
       border: 1px solid rgba(0, 229, 255, 0.16);
       border-radius: 14px;
-      padding: 12px 14px;
+      padding: 10px 14px;
       display: flex;
       flex-direction: column;
-      gap: 8px;
-      font-size: 14px;
-      line-height: 1.4;
+      justify-content: flex-end;
+      gap: 6px;
+      font-size: 13.5px;
+      line-height: 1.35;
     }
     .msg-user { color: #8cb7cc; text-align: right; }
     .msg-ai { color: #e9fbff; text-align: left; }
@@ -306,18 +351,18 @@ def hud():
     footer {
       width: 100%;
       max-width: 600px;
+      margin: 0 auto;
       display: flex;
       justify-content: center;
       gap: 12px;
-      padding-top: 12px;
     }
     button {
       background: rgba(0, 229, 255, 0.08);
       color: var(--cyan);
       border: 1px solid rgba(0, 229, 255, 0.32);
       border-radius: 999px;
-      padding: 10px 20px;
-      font-size: 12px;
+      padding: 9px 18px;
+      font-size: 11.5px;
       letter-spacing: 1.5px;
       text-transform: uppercase;
       cursor: pointer;
@@ -352,7 +397,7 @@ def hud():
     <div id="live-text">Tap the core once to enable hands-free mode.</div>
 
     <div id="log">
-      <div class="msg-ai">System ready. Tap the core to begin continuous listening.</div>
+      <div class="msg-ai">Jarvis: Systems online. Neural voice armed.</div>
     </div>
   </main>
 
@@ -365,39 +410,7 @@ def hud():
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.register('/sw.js', { scope: '/' });
     }
-const jarvisAudio = new Audio();
-jarvisAudio.preload = 'none';
 
-function playChime(freq = 880, duration = 0.08) {
-  try {
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.value = freq;
-    gain.gain.setValueAtTime(0.05, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + duration);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + duration);
-    osc.onended = () => ctx.close();
-  } catch (_) {}
-}
-
-function fallbackSpeak(text, onStart, onDone) {
-  window.speechSynthesis.cancel();
-  const utter = new SpeechSynthesisUtterance(text);
-  if (selectedVoice) utter.voice = selectedVoice;
-  utter.lang = selectedVoice ? selectedVoice.lang : 'en-IN';
-  utter.rate = 1.0;
-  utter.pitch = 0.94;
-  utter.onstart = onStart;
-  utter.onend = onDone;
-  utter.onerror = onDone;
-  window.speechSynthesis.speak(utter);
-}
     const coreWrap = document.getElementById('core-wrap');
     const coreLabel = document.getElementById('core-label');
     const coreSub = document.getElementById('core-sub');
@@ -410,6 +423,9 @@ function fallbackSpeak(text, onStart, onDone) {
     const clearBtn = document.getElementById('clear-log');
 
     const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const jarvisAudio = new Audio();
+    jarvisAudio.preload = 'none';
+
     let rec = null;
     let autoMode = true;
     let sessionActive = false;
@@ -432,6 +448,24 @@ function fallbackSpeak(text, onStart, onDone) {
       window.speechSynthesis.onvoiceschanged = loadVoices;
     }
 
+    function playChime(freq = 880, duration = 0.08) {
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        const ctx = new AudioCtx();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = freq;
+        gain.gain.setValueAtTime(0.05, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + duration);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        osc.stop(ctx.currentTime + duration);
+        osc.onended = () => ctx.close();
+      } catch (_) {}
+    }
+
     function setUI(mode, label, sub, text) {
       coreWrap.className = 'core-wrap' + (mode ? ' state-' + mode : '');
       dot.className = 'dot' + (mode ? ' ' + mode : (sessionActive ? ' active' : ''));
@@ -447,7 +481,9 @@ function fallbackSpeak(text, onStart, onDone) {
       div.className = who === 'user' ? 'msg-user' : 'msg-ai';
       div.textContent = (who === 'user' ? 'You: ' : 'Jarvis: ') + text;
       logEl.appendChild(div);
-      logEl.scrollTop = logEl.scrollHeight;
+      while (logEl.children.length > 3) {
+        logEl.removeChild(logEl.firstChild);
+      }
     }
 
     function stopListening() {
@@ -464,19 +500,65 @@ function fallbackSpeak(text, onStart, onDone) {
       restartTimer = setTimeout(startListening, delay);
     }
 
+    function fallbackSpeak(text, onStart, onDone) {
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(text);
+      if (selectedVoice) utter.voice = selectedVoice;
+      utter.lang = selectedVoice ? selectedVoice.lang : 'en-IN';
+      utter.rate = 1.0;
+      utter.pitch = 0.94;
+      utter.onstart = onStart;
+      utter.onend = onDone;
+      utter.onerror = onDone;
+      window.speechSynthesis.speak(utter);
+    }
+
+    async function speak(text) {
+      isSpeaking = true;
+      stopListening();
+      window.speechSynthesis.cancel();
+      jarvisAudio.pause();
+
+      const onStart = () => setUI('speaking', 'SPEAKING', 'VOICE OUTPUT', text);
+      const onDone = () => {
+        jarvisAudio.onplay = null;
+        jarvisAudio.onended = null;
+        jarvisAudio.onerror = null;
+        isSpeaking = false;
+        if (sessionActive && autoMode) {
+          setUI('listening', 'LISTENING', 'SPEAK NOW', 'Listening...');
+          scheduleListen(250);
+        } else {
+          setUI('', 'READY', 'TAP TO SPEAK', 'Ready.');
+        }
+      };
+
+      jarvisAudio.onplay = onStart;
+      jarvisAudio.onended = onDone;
+      jarvisAudio.onerror = () => fallbackSpeak(text, onStart, onDone);
+      jarvisAudio.src = `/tts?text=${encodeURIComponent(text)}&voice=${encodeURIComponent('en-GB-RyanNeural')}`;
+
+      try {
+        await jarvisAudio.play();
+      } catch (_) {
+        fallbackSpeak(text, onStart, onDone);
+      }
+    }
+
     function startListening() {
       if (!SpeechRec || !sessionActive || isSpeaking || isThinking) return;
       stopListening();
 
       rec = new SpeechRec();
       rec.lang = 'en-IN';
-      rec.continuous = false;       // More reliable auto-restart loop on Android Chrome
+      rec.continuous = false;
       rec.interimResults = true;
       rec.maxAlternatives = 1;
 
       let finalText = '';
 
       rec.onstart = () => {
+        playChime(880, 0.07);
         setUI('listening', 'LISTENING', 'SPEAK NOW', 'Listening...');
       };
 
@@ -518,35 +600,6 @@ function fallbackSpeak(text, onStart, onDone) {
       }
     }
 
-    function speak(text) {
-      isSpeaking = true;
-      stopListening();
-      window.speechSynthesis.cancel();
-
-      const utter = new SpeechSynthesisUtterance(text);
-      if (selectedVoice) utter.voice = selectedVoice;
-      utter.lang = selectedVoice ? selectedVoice.lang : 'en-IN';
-      utter.rate = 1.0;
-      utter.pitch = 0.94;
-
-      utter.onstart = () => setUI('speaking', 'SPEAKING', 'VOICE OUTPUT', text);
-      utter.onend = () => {
-        isSpeaking = false;
-        if (sessionActive && autoMode) {
-          setUI('listening', 'LISTENING', 'SPEAK NOW', 'Listening...');
-          scheduleListen(250);
-        } else {
-          setUI('', 'READY', 'TAP TO SPEAK', 'Ready.');
-        }
-      };
-      utter.onerror = () => {
-        isSpeaking = false;
-        scheduleListen(500);
-      };
-
-      window.speechSynthesis.speak(utter);
-    }
-
     async function sendToJarvis(transcript) {
       isThinking = true;
       stopListening();
@@ -577,10 +630,11 @@ function fallbackSpeak(text, onStart, onDone) {
         setUI('', 'UNSUPPORTED', 'USE CHROME', 'Open this app in Google Chrome.');
         return;
       }
-      // Unlock speechSynthesis on first user gesture
       window.speechSynthesis.cancel();
+      jarvisAudio.pause();
 
       if (sessionActive) {
+        playChime(520, 0.09);
         sessionActive = false;
         isSpeaking = false;
         isThinking = false;
@@ -602,29 +656,8 @@ function fallbackSpeak(text, onStart, onDone) {
     });
 
     clearBtn.addEventListener('click', () => {
-      logEl.innerHTML = '<div class="msg-ai">Log cleared.</div>';
+      logEl.innerHTML = '<div class="msg-ai">Jarvis: Log cleared.</div>';
     });
   </script>
 </body>
 </html>"""
-import io
-import edge_tts
-from fastapi import Query
-from fastapi.responses import StreamingResponse
-
-DEFAULT_VOICE = "en-GB-RyanNeural"
-
-@app.get("/tts")
-async def tts(
-    text: str = Query(..., min_length=1, max_length=600),
-    voice: str = Query(DEFAULT_VOICE),
-    rate: str = Query("+0%"),
-    pitch: str = Query("+0Hz"),
-):
-    communicate = edge_tts.Communicate(text=text.strip(), voice=voice, rate=rate, pitch=pitch)
-    buf = io.BytesIO()
-    async for chunk in communicate.stream():
-        if chunk["type"] == "audio":
-            buf.write(chunk["data"])
-    buf.seek(0)
-    return StreamingResponse(buf, media_type="audio/mpeg")
