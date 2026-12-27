@@ -1,5 +1,7 @@
 import io
+from collections import defaultdict, deque
 from datetime import datetime
+from typing import Optional
 from zoneinfo import ZoneInfo
 
 import edge_tts
@@ -27,8 +29,11 @@ SYSTEM_PROMPT = (
 )
 
 WEATHER_KEYWORDS = (
-    "weather", "temperature", "temp", "rain", "fog", "forecast", "humidity", "cold", "hot"
+    "weather", "temperature", "temp", "rain", "fog", "forecast",
+    "humidity", "cold", "hot", "outside", "warm", "chilly", "degree", "degrees"
 )
+
+SESSION_HISTORY: dict[str, deque[tuple[str, str]]] = defaultdict(lambda: deque(maxlen=12))
 
 ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
   <rect width="512" height="512" fill="#030712"/>
@@ -44,6 +49,7 @@ self.addEventListener('fetch', (e) => e.respondWith(fetch(e.request)));"""
 
 class AskRequest(BaseModel):
     message: str
+    session_id: Optional[str] = "default"
 
 
 def get_ist_datetime() -> str:
@@ -51,9 +57,9 @@ def get_ist_datetime() -> str:
     return now_ist.strftime("%A, %d %B %Y, %I:%M %p IST")
 
 
-def get_weather_summary(
+def get_weather_summary_with_status(
     city: str = DEFAULT_CITY, lat: float = DEFAULT_LAT, lon: float = DEFAULT_LON
-) -> str:
+) -> tuple[str, bool]:
     url = "https://api.open-meteo.com/v1/forecast"
     params = {
         "latitude": lat,
@@ -62,23 +68,48 @@ def get_weather_summary(
         "timezone": "Asia/Kolkata",
     }
     try:
-        with httpx.Client(timeout=4.0) as http:
+        with httpx.Client(timeout=8.0) as http:
             res = http.get(url, params=params)
             res.raise_for_status()
             cur = res.json().get("current", {})
-        return (
+        summary = (
             f"{city} weather: {cur.get('temperature_2m')}°C "
             f"(feels like {cur.get('apparent_temperature')}°C), "
             f"humidity {cur.get('relative_humidity_2m')}%, "
             f"wind {cur.get('wind_speed_10m')} km/h."
         )
+        return summary, True
+    except Exception as exc:
+        print(f"[weather-error] {exc}")
+        return f"{city} live weather fetch failed ({type(exc).__name__}).", False
+
+
+def extract_sources(response) -> list[str]:
+    domains: list[str] = []
+    try:
+        candidates = getattr(response, "candidates", None) or []
+        for cand in candidates:
+            gm = getattr(cand, "grounding_metadata", None)
+            chunks = getattr(gm, "grounding_chunks", None) or []
+            for ch in chunks:
+                web = getattr(ch, "web", None)
+                title = getattr(web, "title", None) or getattr(web, "uri", None)
+                if title and title not in domains:
+                    domains.append(title)
     except Exception:
-        return f"{city} live weather unavailable right now."
+        pass
+    return domains[:3]
 
 
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+@app.get("/weather")
+def weather_debug():
+    summary, ok = get_weather_summary_with_status()
+    return {"ok": ok, "summary": summary}
 
 
 @app.get("/manifest.json")
@@ -132,55 +163,46 @@ async def tts(
     buf.seek(0)
     return StreamingResponse(buf, media_type="audio/mpeg")
 
-import io
-import edge_tts
-from fastapi import Query
-from fastapi.responses import StreamingResponse
-
-DEFAULT_VOICE = "en-GB-RyanNeural"
-
-@app.get("/tts")
-async def tts(
-    text: str = Query(..., min_length=1, max_length=600),
-    voice: str = Query(DEFAULT_VOICE),
-    rate: str = Query("+0%"),
-    pitch: str = Query("+0Hz"),
-):
-    communicate = edge_tts.Communicate(
-        text=text.strip(), voice=voice, rate=rate, pitch=pitch
-    )
-    buf = io.BytesIO()
-    async for chunk in communicate.stream():
-        if chunk["type"] == "audio":
-            buf.write(chunk["data"])
-    buf.seek(0)
-    return StreamingResponse(buf, media_type="audio/mpeg")
 
 @app.post("/ask")
 def ask_jarvis(req: AskRequest):
     user_text = req.message.strip()
     if not user_text:
-        return {"reply": "I did not catch that, sir."}
+        return {"reply": "I did not catch that, sir.", "sources": []}
+
+    sid = (req.session_id or "default").strip() or "default"
+    history = SESSION_HISTORY[sid]
 
     context_lines = [f"Current date and time: {get_ist_datetime()}."]
     if any(word in user_text.lower() for word in WEATHER_KEYWORDS):
-        context_lines.append(get_weather_summary())
+        w_summary, w_ok = get_weather_summary_with_status()
+        if w_ok:
+            context_lines.append(f"Use this exact reading: {w_summary}")
+        else:
+            context_lines.append(w_summary)
 
     dynamic_prompt = f"{SYSTEM_PROMPT} " + " ".join(context_lines)
+
+    contents = []
+    for role, text in history:
+        contents.append(types.Content(role=role, parts=[types.Part.from_text(text=text)]))
+    contents.append(types.Content(role="user", parts=[types.Part.from_text(text=user_text)]))
 
     try:
         response = client.models.generate_content(
             model="gemini-3.5-flash-lite",
-            contents=user_text,
+            contents=contents,
             config=types.GenerateContentConfig(
                 system_instruction=dynamic_prompt,
-                max_output_tokens=120,
+                max_output_tokens=160,
             ),
         )
-        reply = (response.text or "").strip()
-        return {"reply": reply or "Ready when you are."}
-    except Exception as e:
-        return {"reply": f"Connection issue: {str(e)[:80]}"}
+        reply = (response.text or "").strip() or "Ready when you are."
+        history.append(("user", user_text))
+        history.append(("model", reply))
+        return {"reply": reply, "sources": extract_sources(response)}
+    except Exception as exc:
+        return {"reply": f"Connection issue: {str(exc)[:90]}", "sources": []}
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -263,7 +285,7 @@ def hud():
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      gap: 14px;
+      gap: 12px;
       overflow: hidden;
     }
     .core-wrap {
@@ -350,12 +372,21 @@ def hud():
       opacity: 0.92;
       max-width: 600px;
     }
-
+    #sources {
+      min-height: 16px;
+      font-size: 11px;
+      color: var(--muted);
+      text-align: center;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 600px;
+    }
     #log {
       width: 100%;
       max-width: 600px;
       min-height: 0;
-      max-height: 110px;
+      max-height: 106px;
       overflow: hidden;
       background: rgba(6, 16, 30, 0.72);
       border: 1px solid rgba(0, 229, 255, 0.16);
@@ -399,7 +430,7 @@ def hud():
 </head>
 <body>
   <header>
-    <div>J.A.R.V.I.S. // MK-II</div>
+    <div>J.A.R.V.I.S. // MK-IV</div>
     <div class="pill"><span class="dot" id="dot"></span><span id="status-badge">STANDBY</span></div>
   </header>
 
@@ -418,6 +449,7 @@ def hud():
     </div>
 
     <div id="live-text">Tap the core once to enable hands-free mode.</div>
+    <div id="sources"></div>
 
     <div id="log">
       <div class="msg-ai">Jarvis: Systems online. Neural voice armed.</div>
@@ -441,6 +473,7 @@ def hud():
     const badge = document.getElementById('status-badge');
     const eq = document.getElementById('eq');
     const liveText = document.getElementById('live-text');
+    const sourcesEl = document.getElementById('sources');
     const logEl = document.getElementById('log');
     const toggleAutoBtn = document.getElementById('toggle-auto');
     const clearBtn = document.getElementById('clear-log');
@@ -633,10 +666,12 @@ def hud():
         const res = await fetch('/ask', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ message: transcript })
+          body: JSON.stringify({ message: transcript, session_id: 'tab-a7-lite' })
         });
         const data = await res.json();
         const reply = (data.reply || 'No response received.').trim();
+        const srcs = Array.isArray(data.sources) ? data.sources : [];
+        sourcesEl.textContent = srcs.length ? 'Sources: ' + srcs.join(' · ') : '';
         isThinking = false;
         addMsg(reply, 'ai');
         speak(reply);
@@ -679,6 +714,7 @@ def hud():
     });
 
     clearBtn.addEventListener('click', () => {
+      sourcesEl.textContent = '';
       logEl.innerHTML = '<div class="msg-ai">Jarvis: Log cleared.</div>';
     });
   </script>
