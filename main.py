@@ -1,4 +1,5 @@
 import io
+import time
 from collections import defaultdict, deque
 from datetime import datetime
 from typing import Optional
@@ -34,6 +35,7 @@ WEATHER_KEYWORDS = (
 )
 
 SESSION_HISTORY: dict[str, deque[tuple[str, str]]] = defaultdict(lambda: deque(maxlen=12))
+WEATHER_CACHE: dict[str, object] = {"ts": 0.0, "summary": "", "ok": False, "status_code": None}
 
 ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
   <rect width="512" height="512" fill="#030712"/>
@@ -59,7 +61,11 @@ def get_ist_datetime() -> str:
 
 def get_weather_summary_with_status(
     city: str = DEFAULT_CITY, lat: float = DEFAULT_LAT, lon: float = DEFAULT_LON
-) -> tuple[str, bool]:
+) -> tuple[str, bool, Optional[int]]:
+    now = time.monotonic()
+    if WEATHER_CACHE["ok"] and (now - float(WEATHER_CACHE["ts"])) < 600:
+        return str(WEATHER_CACHE["summary"]), True, 200
+
     url = "https://api.open-meteo.com/v1/forecast"
     params = {
         "latitude": lat,
@@ -73,15 +79,22 @@ def get_weather_summary_with_status(
             res.raise_for_status()
             cur = res.json().get("current", {})
         summary = (
-            f"{city} weather: {cur.get('temperature_2m')}°C "
-            f"(feels like {cur.get('apparent_temperature')}°C), "
+            f"{city} weather: {cur.get('temperature_2m')}C "
+            f"(feels like {cur.get('apparent_temperature')}C), "
             f"humidity {cur.get('relative_humidity_2m')}%, "
             f"wind {cur.get('wind_speed_10m')} km/h."
         )
-        return summary, True
+        WEATHER_CACHE.update({"ts": now, "summary": summary, "ok": True, "status_code": 200})
+        return summary, True, 200
+    except httpx.HTTPStatusError as exc:
+        code = exc.response.status_code
+        body = exc.response.text[:160]
+        print(f"[weather-error] HTTP {code}: {body}")
+        WEATHER_CACHE["status_code"] = code
+        return f"{city} live weather fetch failed (HTTP {code}).", False, code
     except Exception as exc:
         print(f"[weather-error] {exc}")
-        return f"{city} live weather fetch failed ({type(exc).__name__}).", False
+        return f"{city} live weather fetch failed ({type(exc).__name__}).", False, None
 
 
 def extract_sources(response) -> list[str]:
@@ -108,8 +121,8 @@ def health():
 
 @app.get("/weather")
 def weather_debug():
-    summary, ok = get_weather_summary_with_status()
-    return {"ok": ok, "summary": summary}
+    summary, ok, status_code = get_weather_summary_with_status()
+    return {"ok": ok, "status_code": status_code, "summary": summary}
 
 
 @app.get("/manifest.json")
@@ -175,7 +188,7 @@ def ask_jarvis(req: AskRequest):
 
     context_lines = [f"Current date and time: {get_ist_datetime()}."]
     if any(word in user_text.lower() for word in WEATHER_KEYWORDS):
-        w_summary, w_ok = get_weather_summary_with_status()
+        w_summary, w_ok, _ = get_weather_summary_with_status()
         if w_ok:
             context_lines.append(f"Use this exact reading: {w_summary}")
         else:
